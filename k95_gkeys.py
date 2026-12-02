@@ -262,10 +262,33 @@ def guardian(parent_pid, executable):
     return 0
 
 
-class KeyboardService:
+def device_present():
+    """True when the K95's G-key input and both vendor lighting endpoints are enumerated."""
+    try:
+        hid = HidSession()
+    except OSError:
+        return False
+    found = []
+    head = hid.dll.hid_enumerate(VID, PID)
+    item = head
+    try:
+        while item:
+            info = item.contents
+            found.append((info.usage_page, info.usage))
+            item = info.next
+    finally:
+        hid.dll.hid_free_enumeration(head)
+    return all(found.count(key) == 1 for key in ((0xFFC0, 2), (0xFFC2, 3), (0xFFC2, 4)))
+
+
+class KeyboardSession:
+    """One connection to the keyboard: G-key listener plus guardian. Any
+    failure (unplug, sleep, OpenRGB error) closes it and restores hardware
+    mode; KeyboardService then opens a fresh session."""
     def __init__(self, executable):
         self.executable = str(executable)
         self.stopped = threading.Event()
+        self.closed = threading.Event()
         self.write_lock = threading.Lock()
         self.update_lock = threading.Lock()
         self.close_lock = threading.Lock()
@@ -298,11 +321,10 @@ class KeyboardService:
             self.listener.start()
             self.ready = True
             threading.Thread(target=self._heartbeat, name='K95 guardian heartbeat', daemon=True).start()
-            atexit.register(self.close)
             LOG.info('K95 G1-G6 software bridge and crash recovery ready')
             return True
         except Exception:
-            LOG.exception('K95 bridge unavailable; lighting disabled to preserve hardware macros')
+            LOG.exception('K95 bridge unavailable; hardware mode kept')
             self.close()
             return False
 
@@ -381,6 +403,79 @@ class KeyboardService:
             LOG.exception('K95 shutdown recovery failed')
         finally:
             self.close_lock.release()
+            self.closed.set()
+
+
+class KeyboardService:
+    """Keeps a KeyboardSession alive across undock/redock, sleep and transient
+    failures. Between sessions the keyboard is left in hardware mode (stored
+    G-key macros work). On reconnect the last colours are re-applied."""
+    RETRY_MIN, RETRY_MAX, STABLE_SECONDS = 2, 60, 120
+
+    def __init__(self, executable):
+        self.executable = str(executable)
+        self.shutdown = threading.Event()
+        self.session = None
+        self.last_colors = None
+        self.supervisor = None
+
+    def start(self):
+        self.supervisor = threading.Thread(target=self._supervise, name='K95 supervisor', daemon=True)
+        self.supervisor.start()
+        atexit.register(self.close)
+        return True
+
+    def _supervise(self):
+        delay = self.RETRY_MIN
+        waiting_logged = False
+        while not self.shutdown.is_set():
+            if not device_present():
+                if not waiting_logged:
+                    LOG.info('K95 not connected; waiting for it to appear')
+                    waiting_logged = True
+                self.shutdown.wait(2)
+                continue
+            if waiting_logged:
+                LOG.info('K95 connected')
+                waiting_logged = False
+                # Let Windows finish enumerating all interfaces after a redock.
+                self.shutdown.wait(2)
+                continue
+            session = KeyboardSession(self.executable)
+            began = time.monotonic()
+            if session.start():
+                self.session = session
+                colors = self.last_colors
+                if colors is not None and not self.shutdown.is_set():
+                    session.push_colors(colors)
+                while not session.stopped.wait(1):
+                    if self.shutdown.is_set():
+                        break
+            self.session = None
+            session.close()
+            session.closed.wait(20)
+            if self.shutdown.is_set():
+                break
+            delay = self.RETRY_MIN if time.monotonic() - began > self.STABLE_SECONDS else min(delay * 2, self.RETRY_MAX)
+            LOG.info('K95 session ended; reconnecting in %ss', delay)
+            self.shutdown.wait(delay)
+
+    def push_colors(self, colors):
+        if not valid_colors(colors):
+            raise ValueError('Expected 139 six-digit RGB colors')
+        self.last_colors = list(colors)
+        session = self.session
+        if session is not None:
+            session.push_colors(colors)
+
+    def close(self):
+        self.shutdown.set()
+        session = self.session
+        if session is not None:
+            session.close()
+            session.closed.wait(20)
+        if self.supervisor is not None and self.supervisor is not threading.current_thread():
+            self.supervisor.join(timeout=25)
 
 
 if __name__ == '__main__':
